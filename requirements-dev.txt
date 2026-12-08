@@ -1,0 +1,4 @@
+-r requirements.txt
+
+# Проверка качества кода утилитой pylint (конфигурация .pylintrc)
+pylint>=3.0
