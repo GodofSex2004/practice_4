@@ -89,6 +89,11 @@ class Quadtree:
     def insert(self, point: Point, color: Color) -> bool:
         """Insert a point into the tree.
 
+        The node is split along the path to ``point`` until the point maps to a
+        single pixel cell. Only that cell receives the new color; neighboring
+        cells keep their previous colors. Inserting a point into an occupied
+        pixel replaces its color.
+
         For image compression the tree is typically built in bulk via
         :meth:`build_from_pixels`, but this method is provided to satisfy the
         required tree API and to support incremental usage.
@@ -103,15 +108,26 @@ class Quadtree:
         if not self.boundary.contains(point):
             return False
 
-        # If this is a leaf, absorb the value by averaging with existing color.
-        if self.is_leaf:
-            self.mean_color = _average_colors([self.mean_color, color])
-            return True
+        # Descend into the child that owns the point, if the node is split.
+        if not self.is_leaf:
+            for child in self.children:
+                if child.insert(point, color):
+                    return True
+            return False
 
-        for child in self.children:
-            if child.insert(point, color):
-                return True
-        return False
+        # A leaf spanning more than one pixel is split so that the inserted
+        # point gets its own cell instead of recoloring the whole region.
+        if self.boundary.width > 1 or self.boundary.height > 1:
+            self._split_leaf()
+            for child in self.children:
+                if child.insert(point, color):
+                    return True
+            return False
+
+        # The point now maps to a single pixel; store the inserted value.
+        self.mean_color = color
+        self.error = 0.0
+        return True
 
     def subdivide(
         self,
@@ -128,6 +144,21 @@ class Quadtree:
         if not self.boundary.can_subdivide():
             return
 
+        children: List[Quadtree] = []
+        for rect in self._quadrant_rects():
+            child = Quadtree.build_from_pixels(
+                pixels=pixels,
+                boundary=rect,
+                threshold=threshold,
+                min_size=min_size,
+                max_depth=max_depth,
+                depth=self.depth + 1,
+            )
+            children.append(child)
+        self.children = children
+
+    def _quadrant_rects(self) -> List[Rect]:
+        """Return non-empty quadrant rectangles for this node."""
         mid_w = self.boundary.width // 2
         mid_h = self.boundary.height // 2
         # Ensure non-empty quadrants when dimensions are odd.
@@ -145,21 +176,24 @@ class Quadtree:
                 heights[1],
             ),  # SE
         ]
+        return [rect for rect in rects if rect.width > 0 and rect.height > 0]
 
-        children: List[Quadtree] = []
-        for rect in rects:
-            if rect.width <= 0 or rect.height <= 0:
-                continue
-            child = Quadtree.build_from_pixels(
-                pixels=pixels,
+    def _split_leaf(self) -> None:
+        """Split a leaf into four children inheriting its current color.
+
+        Unlike :meth:`subdivide`, this does not need pixel data: each child is
+        initialized with the parent's mean color so that only the inserted
+        point's cell is eventually recolored.
+        """
+        self.children = [
+            Quadtree(
                 boundary=rect,
-                threshold=threshold,
-                min_size=min_size,
-                max_depth=max_depth,
+                mean_color=self.mean_color,
+                error=self.error,
                 depth=self.depth + 1,
             )
-            children.append(child)
-        self.children = children
+            for rect in self._quadrant_rects()
+        ]
 
     @classmethod
     def build_from_pixels(
@@ -331,14 +365,3 @@ def _region_stats(
 
     error = dev_total / (count * 3)
     return mean, error
-
-
-def _average_colors(colors: Sequence[Color]) -> Color:
-    """Average a sequence of RGB colors."""
-    if not colors:
-        return (0, 0, 0)
-    count = len(colors)
-    r_total = sum(color[0] for color in colors)
-    g_total = sum(color[1] for color in colors)
-    b_total = sum(color[2] for color in colors)
-    return (r_total // count, g_total // count, b_total // count)
