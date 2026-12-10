@@ -10,7 +10,11 @@ from typing import List, Sequence, Tuple
 
 from PIL import Image, ImageDraw
 
-from .compressor import ImageCompressor, image_to_pixels
+from .compressor import (
+    ImageCompressor,
+    ensure_input_not_overwritten,
+    image_to_pixels,
+)
 from .tree import Quadtree, Rect
 
 
@@ -105,6 +109,16 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.gif_scale < 1:
         parser.error("--gif-scale must be >= 1")
 
+    try:
+        ensure_input_not_overwritten(
+            input_path,
+            output_path,
+            boundaries_path,
+            gif_path,
+        )
+    except ValueError as exc:
+        parser.error(str(exc))
+
     compressor = ImageCompressor(min_size=args.min_size, max_depth=args.max_depth)
 
     if args.threads == 1:
@@ -162,10 +176,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         boundary_image.save(boundaries_path)
 
     if gif_path is not None:
-        # Build a global tree for a coherent GIF (single-threaded, bonus feature).
-        # This keeps the GIF meaningful while the main compression used threads.
-        root = compressor.build_tree(pixels, threshold=args.threshold)
-        frames = compressor.render_progressive_frames(root, image.size, scale=args.gif_scale)
+        # Animate the actual per-tile trees used for the output. Building a
+        # separate global tree here would show a different compression result.
+        frames = compressor.render_progressive_frames_many(
+            [item.tree for item in results],
+            image.size,
+            scale=args.gif_scale,
+        )
         if frames:
             gif_path.parent.mkdir(parents=True, exist_ok=True)
             frames[0].save(

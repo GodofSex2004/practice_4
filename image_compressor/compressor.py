@@ -13,6 +13,36 @@ from .tree import Color, Quadtree, Rect
 Box = Tuple[int, int, int, int]
 
 
+def ensure_input_not_overwritten(
+    source_path: str | Path,
+    *output_paths: str | Path | None,
+) -> None:
+    """Raise ``ValueError`` if any output path points at the source image."""
+    source = Path(source_path)
+    for output_path in output_paths:
+        if output_path is None:
+            continue
+        output = Path(output_path)
+        if _paths_refer_to_same_file(source, output):
+            raise ValueError(
+                f"Refusing to overwrite the input image: {source} "
+                f"(destination: {output})"
+            )
+
+
+def _paths_refer_to_same_file(first: Path, second: Path) -> bool:
+    """Return True if two paths resolve to the same filesystem entry."""
+    try:
+        if first.exists() and second.exists():
+            return first.samefile(second)
+    except OSError:
+        pass
+    try:
+        return first.resolve() == second.resolve()
+    except OSError:
+        return False
+
+
 @dataclass
 class CompressionResult:
     """Result of an image compression run."""
@@ -72,6 +102,8 @@ class ImageCompressor:
         output = Path(output_path)
         boundaries = Path(boundaries_path) if boundaries_path else None
         gif = Path(gif_path) if gif_path else None
+
+        ensure_input_not_overwritten(source, output, boundaries, gif)
 
         image = Image.open(source).convert("RGB")
         pixels = image_to_pixels(image)
@@ -167,21 +199,52 @@ class ImageCompressor:
         scale: int = 1,
         line_color: Color = (255, 0, 0),
     ) -> List[Image.Image]:
-        """Render frames showing progressive subdivision of the quadtree.
+        """Render frames showing progressive subdivision of one tree."""
+        return self.render_progressive_frames_many(
+            [root],
+            size,
+            scale=scale,
+            line_color=line_color,
+        )
 
-        Each frame represents the tree cut at a given depth. This is used for the
-        optional GIF bonus feature.
+    def render_progressive_frames_many(
+        self,
+        roots: Sequence[Quadtree],
+        size: Tuple[int, int],
+        *,
+        scale: int = 1,
+        line_color: Color = (255, 0, 0),
+    ) -> List[Image.Image]:
+        """Render progressive frames for one tree or a forest of tile trees.
+
+        The last frame is rendered exactly like :meth:`render`, so it always
+        matches the actual compression result (including threaded tile mode).
+        Intermediate frames additionally draw subdivision boundaries.
         """
         if scale < 1:
             raise ValueError("scale must be >= 1")
 
-        max_depth = root.max_depth()
+        active_roots = [root for root in roots if not root.deleted]
+        if not active_roots:
+            return []
+
+        max_depth = max(root.max_depth() for root in active_roots)
         frames: List[Image.Image] = []
         for depth in range(max_depth + 1):
-            frame = self._render_depth_frame(root, size=size, depth_limit=depth)
-            draw = ImageDraw.Draw(frame)
-            for node in _nodes_at_or_leaves_before_depth(root, depth):
-                draw.rectangle(node.boundary.as_box(), outline=line_color, width=1)
+            frame = self._render_depth_frame_many(
+                active_roots,
+                size=size,
+                depth_limit=depth,
+            )
+            if depth < max_depth:
+                draw = ImageDraw.Draw(frame)
+                for root in active_roots:
+                    for node in _nodes_at_or_leaves_before_depth(root, depth):
+                        draw.rectangle(
+                            node.boundary.as_box(),
+                            outline=line_color,
+                            width=1,
+                        )
 
             if scale > 1:
                 frame = frame.resize(
@@ -199,10 +262,25 @@ class ImageCompressor:
         depth_limit: int,
     ) -> Image.Image:
         """Render an image using nodes at ``depth_limit`` (or leaves above it)."""
+        return self._render_depth_frame_many(
+            [root],
+            size=size,
+            depth_limit=depth_limit,
+        )
+
+    def _render_depth_frame_many(
+        self,
+        roots: Sequence[Quadtree],
+        *,
+        size: Tuple[int, int],
+        depth_limit: int,
+    ) -> Image.Image:
+        """Render a depth-limited view over one tree or a forest of trees."""
         image = Image.new("RGB", size)
         draw = ImageDraw.Draw(image)
-        for node in _nodes_at_or_leaves_before_depth(root, depth_limit):
-            draw.rectangle(node.boundary.as_box(), fill=node.mean_color)
+        for root in roots:
+            for node in _nodes_at_or_leaves_before_depth(root, depth_limit):
+                draw.rectangle(node.boundary.as_box(), fill=node.mean_color)
         return image
 
     def compress_region(
@@ -235,6 +313,8 @@ def _nodes_at_or_leaves_before_depth(root: Quadtree, depth_limit: int) -> List[Q
     result: List[Quadtree] = []
 
     def walk(node: Quadtree) -> None:
+        if node.deleted:
+            return
         if node.is_leaf or node.depth == depth_limit:
             result.append(node)
             return

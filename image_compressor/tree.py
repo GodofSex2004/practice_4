@@ -42,7 +42,18 @@ class Rect:
         )
 
     def intersects(self, other: "Rect") -> bool:
-        """Check whether this rectangle intersects another rectangle."""
+        """Check whether this rectangle intersects another rectangle.
+
+        Degenerate rectangles of zero (or negative) area never intersect
+        anything, which keeps range queries and deletion no-ops for them.
+        """
+        if (
+            self.width <= 0
+            or self.height <= 0
+            or other.width <= 0
+            or other.height <= 0
+        ):
+            return False
         return not (
             self.x + self.width <= other.x
             or other.x + other.width <= self.x
@@ -73,6 +84,7 @@ class Quadtree:
         error: Color variance/error for the region.
         depth: Depth of this node in the tree (root has depth 0).
         children: Four child nodes in order: NW, NE, SW, SE. Empty for leaves.
+        deleted: True if this whole region was deleted and stores no data.
     """
 
     boundary: Rect
@@ -80,6 +92,7 @@ class Quadtree:
     error: float = 0.0
     depth: int = 0
     children: List["Quadtree"] = field(default_factory=list)
+    deleted: bool = False
 
     @property
     def is_leaf(self) -> bool:
@@ -118,15 +131,20 @@ class Quadtree:
         # A leaf spanning more than one pixel is split so that the inserted
         # point gets its own cell instead of recoloring the whole region.
         if self.boundary.width > 1 or self.boundary.height > 1:
+            # If this region was deleted, its new children stay empty until the
+            # inserted point reactivates the branch that owns it.
             self._split_leaf()
+            self.deleted = False
             for child in self.children:
                 if child.insert(point, color):
                     return True
             return False
 
-        # The point now maps to a single pixel; store the inserted value.
+        # The point now maps to a single pixel; store the inserted value and
+        # reactivate the cell if it was previously deleted.
         self.mean_color = color
         self.error = 0.0
+        self.deleted = False
         return True
 
     def subdivide(
@@ -139,7 +157,9 @@ class Quadtree:
         """Split this node into four children and build them recursively."""
         if self.depth >= max_depth:
             return
-        if min(self.boundary.width, self.boundary.height) <= min_size:
+        # Compare the larger side with ``min_size``: a 1-pixel-wide (or
+        # 1-pixel-tall) strip can still be split along its long axis.
+        if max(self.boundary.width, self.boundary.height) <= min_size:
             return
         if not self.boundary.can_subdivide():
             return
@@ -191,6 +211,7 @@ class Quadtree:
                 mean_color=self.mean_color,
                 error=self.error,
                 depth=self.depth + 1,
+                deleted=self.deleted,
             )
             for rect in self._quadrant_rects()
         ]
@@ -224,7 +245,7 @@ class Quadtree:
         should_split = (
             error > threshold
             and depth < max_depth
-            and min(boundary.width, boundary.height) > min_size
+            and max(boundary.width, boundary.height) > min_size
             and boundary.can_subdivide()
         )
         if should_split:
@@ -245,6 +266,8 @@ class Quadtree:
         Returns:
             List of matching leaf nodes.
         """
+        if self.deleted or region.width <= 0 or region.height <= 0:
+            return []
         if not self.boundary.intersects(region):
             return []
 
@@ -257,44 +280,58 @@ class Quadtree:
         return matches
 
     def delete(self, region: Rect) -> bool:
-        """Delete (prune) nodes intersecting a region.
+        """Delete (prune) all data intersecting a region.
 
-        This operation removes child nodes for any node fully covered by
-        ``region`` and collapses partially affected branches when all children
-        are removed.
+        Affected leaves are split as needed so the deletion is exact down to
+        pixel cells. Deleted nodes stay in the tree as empty placeholders, which
+        keeps the full region coverage and allows :meth:`insert` to reactivate
+        any previously deleted area. A branch whose whole region is empty is
+        collapsed into one deleted node.
 
         Args:
             region: Area to delete/prune.
 
         Returns:
-            True if this node became empty/removed relative to its parent.
+            True if this node/subtree is now completely deleted, False otherwise.
         """
+        if region.width <= 0 or region.height <= 0:
+            return False
+        if self.deleted:
+            return True
         if not self.boundary.intersects(region):
             return False
 
         # If the whole node is inside the region, delete it.
         if _contains_rect(region, self.boundary):
-            self.children.clear()
-            # Mark as "empty" by setting zero area color info; caller may drop it.
-            self.error = 0.0
+            self._mark_deleted()
             return True
 
         if self.is_leaf:
-            # Partial overlap with a leaf: keep the leaf (image blocks are atomic).
-            return False
+            # A single pixel cannot be split; a partial overlap keeps it.
+            if not self.boundary.can_subdivide():
+                return False
+            # Split the leaf so the requested region can be removed exactly.
+            self._split_leaf()
 
-        remaining: List[Quadtree] = []
         for child in self.children:
-            removed = child.delete(region)
-            if not removed:
-                remaining.append(child)
-        self.children = remaining
+            child.delete(region)
 
-        # If all children were removed, this node becomes a deletable leaf.
-        return not self.children
+        # Collapse a branch if all of its children are now empty.
+        if all(child.deleted for child in self.children):
+            self._mark_deleted()
+            return True
+        return False
+
+    def _mark_deleted(self) -> None:
+        """Mark this node as an empty placeholder for its whole region."""
+        self.children.clear()
+        self.deleted = True
+        self.error = 0.0
 
     def leaves(self) -> Iterator["Quadtree"]:
-        """Iterate over leaf nodes in depth-first order."""
+        """Iterate over non-empty leaf nodes in depth-first order."""
+        if self.deleted:
+            return
         if self.is_leaf:
             yield self
             return
@@ -302,17 +339,23 @@ class Quadtree:
             yield from child.leaves()
 
     def count_nodes(self) -> int:
-        """Return the total number of nodes in the tree."""
+        """Return the total number of non-empty nodes in the tree."""
+        if self.deleted:
+            return 0
         return 1 + sum(child.count_nodes() for child in self.children)
 
     def count_leaves(self) -> int:
-        """Return the number of leaf nodes in the tree."""
+        """Return the number of non-empty leaf nodes in the tree."""
+        if self.deleted:
+            return 0
         if self.is_leaf:
             return 1
         return sum(child.count_leaves() for child in self.children)
 
     def max_depth(self) -> int:
-        """Return the maximum depth of the tree."""
+        """Return the maximum depth of the tree, or -1 if it is empty."""
+        if self.deleted:
+            return -1
         if self.is_leaf:
             return self.depth
         return max(child.max_depth() for child in self.children)
